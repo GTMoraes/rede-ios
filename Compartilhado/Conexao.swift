@@ -124,13 +124,13 @@ enum Rede {
     /// Por que a última procura falhou (mensagem do iOS), para aparecer na tela.
     static var ultimaFalha: String?
 
-    private static func responde(_ url: URL, app: String, timeout: TimeInterval) async -> Bool {
+    private static func responde(_ url: URL, app: String, timeout: TimeInterval, anotar: Bool = true) async -> Bool {
         let r = pedido(url, timeout: timeout, token: false)
         do {
             let id = try await json(Identidade.self, r)
             return id.app == app
         } catch {
-            ultimaFalha = "\(url.host ?? ""): \(error.localizedDescription)"
+            if anotar { ultimaFalha = "\(url.host ?? ""): \(error.localizedDescription)" }
             return false
         }
     }
@@ -154,5 +154,38 @@ enum Rede {
             return Enderecos(roteador: nil, servidor: ts, modo: .soServidor)
         }
         return Enderecos(roteador: nil, servidor: nil, modo: .semConexao)
+    }
+
+    /// Só o roteador, com pressa: tenta em casa e pela Tailscale ao mesmo tempo e fica com quem responder primeiro.
+    /// É o que o iPhone usa quando o relógio o acorda: fora de casa, esperar a rede local custaria 2 s.
+    static func acharRoteador() async -> (base: URL, modo: Modo)? {
+        await withTaskGroup(of: (URL, Modo)?.self) { g -> (base: URL, modo: Modo)? in
+            g.addTask { await emCasa().map { ($0, Modo.casa) } }
+            g.addTask {
+                let ponte = url(URL(string: "http://\(Config.servidorTS)")!, "/router/nm")
+                return await responde(url(ponte, "/id"), app: "netmon", timeout: 6, anotar: false) ? (ponte, Modo.fora) : nil
+            }
+            for await r in g {
+                if let r { g.cancelAll(); return (base: r.0, modo: r.1) }
+            }
+            return nil
+        }
+    }
+
+    /// O roteador direto, pela rede de casa.
+    static func emCasa() async -> URL? {
+        let rot = URL(string: "http://\(Config.roteador)/nm")!
+        return await responde(url(rot, "/id"), app: "netmon", timeout: 4, anotar: false) ? rot : nil
+    }
+
+    /// Lê tudo do roteador e resume para o relógio. Com `acao` (approve ou block), manda antes e lê depois: o que volta
+    /// é o que o roteador passou a dizer, não o que foi pedido.
+    static func resumo(_ base: URL, acao: String? = nil, mac: String = "", nomes: [String: String],
+                       via: String) async throws -> Resumo {
+        if let acao {
+            _ = try await dados(pedido(url(base, "/api?a=\(acao)&mac=\(mac)"), metodo: "POST", timeout: 15))
+        }
+        let d = try await json(RespostaRoteador.self, pedido(url(base, "/api?a=all"), timeout: 8))
+        return Resumo(d, nomes: nomes, via: via)
     }
 }

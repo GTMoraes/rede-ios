@@ -1,9 +1,20 @@
-name: Gerar e enviar ao TestFlight
+name: Gerar o IPA (AltStore e link assinado)
+
+# Compila o app do iPhone, com o do relogio dentro, num macOS do GitHub. Saem dois, do mesmo build:
+#  - o do link assinado: pela conta paga (ad hoc, cloud signing com a chave da API do App Store Connect), so para o
+#    iPhone e o relogio registrados nela, com push. Leva dentro os UDIDs, por isso NUNCA vai para o Release nem para os
+#    artefatos, que sao publicos: vai para o MinIO do GT-SRV, num endereco secreto (ferramentas/atualizacao.py). O Bark
+#    avisa quando fica pronto e o proprio app se atualiza (App/Atualizacao.swift). Precisa dos 5 segredos:
+#    ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8, APPLE_TEAM_ID e APPS_ENVIO;
+#  - o da AltStore: sem assinatura, sem push e SEM o app do relogio, num Release. E o plano B.
+# NADA vai para o TestFlight (decisao de dez/2026).
+# Nao renomeie este arquivo: o numero da build e o numero da execucao dele, e voltaria para 1.
 
 on:
   push:
     paths-ignore:
       - '**/*.md'
+      - 'ferramentas/**'
       - 'roteador/**'
       - 'servidor-gt-srv/**'
   workflow_dispatch:
@@ -12,19 +23,70 @@ concurrency:
   group: build-ipa
   cancel-in-progress: true
 
+permissions:
+  contents: write   # para criar o Release com o .ipa da AltStore
+
 jobs:
   ipa:
-    runs-on: macos-26
-    timeout-minutes: 40
+    # Imagem com Xcode 27 (a mesma do Nobreak e do Adaptador DeWalt)
+    runs-on: xcode-27
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
 
       - name: Escolher o Xcode mais novo
         run: |
-          XC=$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
-          sudo xcode-select -s "$XC"
+          ls -d /Applications/Xcode*.app || true
+          XC=$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -vi beta | sort -V | tail -1 || true)
+          if [ -n "$XC" ]; then sudo xcode-select -s "$XC"; else echo "uso o Xcode padrao da imagem"; fi
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
+          echo "SDK do iOS: $(xcrun --sdk iphoneos --show-sdk-version)"
+
+      - name: Garantir a plataforma do watchOS
+        # Com o app do relogio dentro, o Xcode so arquiva se a plataforma do watchOS estiver instalada
+        # ("watchOS 27 must be installed in order to archive the scheme"). A imagem pode vir sem ela.
+        run: |
+          V="$(xcrun --sdk watchos --show-sdk-version 2>/dev/null || true)"
+          echo "SDK do watchOS: ${V:-nenhum}"
+          tem() { xcrun simctl list runtimes 2>/dev/null | grep -q "watchOS ${V%%.*}\."; }
+          if [ -n "$V" ] && tem; then echo "ja instalada"; exit 0; fi
+          for N in 1 2 3; do
+            echo "baixando a plataforma do watchOS (tentativa $N)"
+            if sudo xcodebuild -downloadPlatform watchOS; then break; fi
+            sleep 20
+          done
+          xcrun simctl list runtimes | grep watchOS || echo "ainda sem ela: se o build reclamar do watchOS, e isto"
+
+      - name: Conferir quais .swift entram no build
+        # O XcodeGen compila SO as pastas do project.yml: App/ (iPhone), Relogio/ e Compartilhado/ (os dois). Um
+        # .swift em outra pasta e ignorado em silencio e o build sai verde com o codigo velho.
+        run: |
+          set -euo pipefail
+          echo "=== commit: $(git rev-parse --short HEAD) - $(git log -1 --format='%cd %s' --date=iso)"
+          for f in App/*.swift Relogio/*.swift Compartilhado/*.swift; do
+            printf "  %-34s %7s bytes  md5 %s\n" "$f" "$(wc -c < "$f" | tr -d ' ')" "$(md5 -q "$f" | cut -c1-8)"
+          done
+          FORA="$(find . -name '*.swift' -not -path './App/*' -not -path './Relogio/*' -not -path './Compartilhado/*' -not -path './build*' -not -path './.git/*')"
+          if [ -n "$FORA" ]; then
+            echo "!!! .swift FORA das pastas do build (o build ignora):"
+            echo "$FORA"
+            exit 1
+          fi
+
+      - name: Carimbar a versao no app
+        # Aparece no rodape do app do iPhone, em Ajustes > Sobre e no rodape do app do relogio.
+        run: |
+          set -euo pipefail
+          QUANDO="$(TZ=America/Recife date '+%d/%m %H:%M')"
+          cat > Compartilhado/BuildInfo.swift <<EOS
+          // Gerado pelo workflow a cada build - nao edite.
+          enum BuildInfo {
+              static let commit = "${GITHUB_SHA::7}"
+              static let date   = "$QUANDO"
+              static let run    = "${GITHUB_RUN_NUMBER}"
+          }
+          EOS
+          cat Compartilhado/BuildInfo.swift
 
       # tabela de fabricantes (consulta de MAC): lista do Wireshark, ou a da IEEE se ela falhar. Se as duas
       # falharem, o build segue com a tabela vazia e o app consulta só pela internet.
@@ -65,66 +127,181 @@ jobs:
           brew install xcodegen
           xcodegen generate
 
-      # compila e arquiva sem assinatura (serve de conferência mesmo sem os segredos da Apple)
-      - name: Compilar e arquivar
-        env:
-          BUILD: ${{ github.run_number }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      - name: Compilar sem assinatura
+        # Sem -sdk: ele valeria tambem para o app do relogio, que precisa do SDK do watchOS.
         run: |
           set -o pipefail
-          xcodebuild -project Rede.xcodeproj -scheme Rede -configuration Release -sdk iphoneos \
+          xcodebuild -project Rede.xcodeproj -scheme Rede -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath build -archivePath build/Rede.xcarchive \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CURRENT_PROJECT_VERSION="$BUILD" \
-            archive 2>&1 | tee xcodebuild.log | grep -E "error:|ARCHIVE (SUCCEEDED|FAILED)" || true
+            CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER}" \
+            archive 2>&1 | tee xcodebuild.log | grep -E "error:|warning: .*(deprecated|unavailable)|ARCHIVE (SUCCEEDED|FAILED)" || true
           grep -q "ARCHIVE SUCCEEDED" xcodebuild.log
 
-      # TestFlight: só roda com os 4 segredos do repositório (Settings › Secrets and variables › Actions):
-      #   ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8 (texto do .p8 da chave da API do App Store Connect, função Admin)
-      #   e APPLE_TEAM_ID. Assinatura gerenciada pela Apple: nenhum certificado no runner.
-      - name: Enviar ao TestFlight
+      - name: Conferir o app do iPhone e o do relogio
+        run: |
+          python3 - <<'PY'
+          import plistlib, pathlib, sys
+          app = pathlib.Path("build/Rede.xcarchive/Products/Applications/Rede.app")
+          d = plistlib.loads((app / "Info.plist").read_bytes())
+          erros = []
+          if not d.get("NSLocalNetworkUsageDescription"):
+              erros.append("falta NSLocalNetworkUsageDescription (o iOS bloqueia o roteador)")
+          # NSAllowsLocalNetworking junto faz o iOS ignorar o "permitir tudo", e o app perde o GT-SRV pela Tailscale
+          if d.get("NSAppTransportSecurity") != {"NSAllowsArbitraryLoads": True}:
+              erros.append(f"NSAppTransportSecurity mudou: {d.get('NSAppTransportSecurity')}")
+          if "rede" not in [s for t in d.get("CFBundleURLTypes", []) for s in t.get("CFBundleURLSchemes", [])]:
+              erros.append("falta o esquema rede:// (o toque no Bark nao abre o app)")
+          prim = d.get("CFBundleIcons", {}).get("CFBundlePrimaryIcon", {})
+          if not prim.get("CFBundleIconFiles") and not prim.get("CFBundleIconName"):
+              erros.append("Info.plist sem o icone")
+          rel = app / "Watch" / "RedeRelogio.app"
+          if not (rel / "Info.plist").exists():
+              erros.append("o app do relogio NAO esta em Watch/")
+          else:
+              r = plistlib.loads((rel / "Info.plist").read_bytes())
+              print("relogio:", r.get("CFBundleIdentifier"), "build", r.get("CFBundleVersion"), "| watchOS minimo", r.get("MinimumOSVersion"),
+                    "| plataforma", r.get("CFBundleSupportedPlatforms"))
+              if r.get("CFBundleSupportedPlatforms") != ["WatchOS"]:
+                  erros.append("o app do relogio nao foi compilado para o watchOS")
+              if not r.get("WKApplication") or r.get("WKCompanionAppBundleIdentifier") != d.get("CFBundleIdentifier"):
+                  erros.append("o app do relogio nao aponta para o do iPhone (WKCompanionAppBundleIdentifier)")
+              if not r.get("NSAppTransportSecurity", {}).get("NSAllowsArbitraryLoads"):
+                  erros.append("relogio sem NSAllowsArbitraryLoads (ele nao falaria com o roteador, que e http)")
+              for k in ("CFBundleVersion", "CFBundleShortVersionString"):
+                  if r.get(k) != d.get(k):
+                      erros.append(f"{k} do relogio diferente do iPhone")
+          print("iPhone:", d.get("CFBundleIdentifier"), d.get("CFBundleShortVersionString"), "build", d.get("CFBundleVersion"))
+          if erros:
+              sys.exit("!!! " + "\n!!! ".join(erros))
+          print("OK")
+          PY
+
+      - name: Empacotar o .ipa da AltStore
+        # Sem o app do relogio: a AltStore nao instala nele.
+        run: |
+          set -euo pipefail
+          # Nome UNICO por build: com nome fixo, o navegador salva "(1).ipa" e e facil instalar o antigo.
+          IPA="Rede-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::7}.ipa"
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
+          rm -rf Payload
+          mkdir Payload
+          cp -R build/Rede.xcarchive/Products/Applications/Rede.app Payload/
+          rm -rf Payload/Rede.app/_CodeSignature Payload/Rede.app/Watch
+          zip -qry "$IPA" Payload
+          ls -lh "$IPA"
+
+      - name: Assinar pela sua conta (link assinado, ad hoc)
+        id: assinado
+        continue-on-error: true
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          BUILD: ${{ github.run_number }}
+          APPS_ENVIO: ${{ secrets.APPS_ENVIO }}
         run: |
-          if [ -z "$ASC_KEY_ID" ] || [ -z "$ASC_ISSUER_ID" ] || [ -z "$ASC_KEY_P8" ] || [ -z "$APPLE_TEAM_ID" ]; then
-            echo "Sem os segredos do App Store Connect: pulei o TestFlight."
-            exit 0
-          fi
-          set -o pipefail
+          for V in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8 APPLE_TEAM_ID APPS_ENVIO; do
+            if [ -z "${!V}" ]; then
+              echo "Sem o segredo $V: so o IPA da AltStore, sem o relogio."
+              echo "### Link assinado pulado: falta o segredo $V (LEIA-ME.md, Instalar no iPhone)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          set -euo pipefail
           K="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
           printf '%s\n' "$ASC_KEY_P8" > "$K"
+          trap 'rm -f "$K"' EXIT
           AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$K" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
-          # assinatura provisória já com as permissões (push); a exportação assina de verdade e as mantém
-          codesign --force --sign - --entitlements App/Rede.entitlements build/Rede.xcarchive/Products/Applications/Rede.app
-          cat > "$RUNNER_TEMP/export.plist" <<PLIST
+          APP=build/Rede.xcarchive/Products/Applications/Rede.app
+          # de onde o app confere se ha versao nova (so o assinado leva isso)
+          python3 ferramentas/atualizacao.py endereco rede "$APP"
+          # de dentro para fora: o do relogio primeiro, depois o do iPhone, com o push. O export re-assina tudo na nuvem, com o certificado de
+          # distribuicao e um perfil ad hoc para cada app, com os aparelhos registrados
+          codesign --force --sign - "$APP/Watch/RedeRelogio.app"
+          codesign --force --sign - --entitlements App/Rede.entitlements "$APP"
+          cat > "$RUNNER_TEMP/export.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
-            <key>method</key><string>app-store-connect</string>
-            <key>destination</key><string>upload</string>
+            <key>method</key><string>release-testing</string>
             <key>teamID</key><string>$APPLE_TEAM_ID</string>
             <key>signingStyle</key><string>automatic</string>
-            <key>testFlightInternalTestingOnly</key><true/>
-            <key>manageAppVersionAndBuildNumber</key><false/>
-            <key>uploadSymbols</key><false/>
+            <key>thinning</key><string>&lt;none&gt;</string>
           </dict></plist>
-          PLIST
+          EOF
           xcodebuild -exportArchive -archivePath build/Rede.xcarchive -exportPath build/export \
             -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${AUTH[@]}" 2>&1 | tee export.log
-          grep -qE "EXPORT SUCCEEDED|Upload succeeded|Uploaded" export.log
-          rm -f "$K"
-          echo "### TestFlight" >> $GITHUB_STEP_SUMMARY
-          echo "Build $BUILD enviada. Em ~10 a 20 min aparece no app TestFlight do iPhone." >> $GITHUB_STEP_SUMMARY
+          grep -q "EXPORT SUCCEEDED" export.log
+          ASSINADO="$(ls build/export/*.ipa | head -1)"
+          ls -lh "$ASSINADO"
+
+          # conferir: os dois apps assinados, cada um com o seu perfil e os aparelhos
+          rm -rf ver && mkdir ver && unzip -q "$ASSINADO" -d ver
+          APPV=ver/Payload/Rede.app
+          RELV="$APPV/Watch/RedeRelogio.app"
+          codesign --verify --strict "$RELV"
+          codesign --verify --deep --strict "$APPV"
+          security cms -D -i "$APPV/embedded.mobileprovision" > perfil.plist
+          security cms -D -i "$RELV/embedded.mobileprovision" > perfil-relogio.plist
+          codesign -d --entitlements - --xml "$APPV" > ent.plist 2>/dev/null \
+            || codesign -d --entitlements :- "$APPV" > ent.plist 2>/dev/null || true
+          python3 - <<'PY'
+          import plistlib, re, sys, os
+          p, r = (plistlib.load(open(f, "rb")) for f in ("perfil.plist", "perfil-relogio.plist"))
+          ap, ar = p.get("ProvisionedDevices", []), r.get("ProvisionedDevices", [])
+          # so a quantidade e os 8 primeiros caracteres (o modelo do chip): o log e publico
+          chips = lambda l: ", ".join(sorted({u[:8] if "-" in u else "antigo" for u in l}))
+          print("perfil do iPhone: ", len(ap), "aparelho(s), chips", chips(ap), "| vence", p.get("ExpirationDate"))
+          print("perfil do relogio:", len(ar), "aparelho(s), chips", chips(ar), "| vence", r.get("ExpirationDate"))
+          if not ap or not ar:
+              sys.exit("!!! perfil sem aparelhos: registre o iPhone e o relogio em Devices (developer.apple.com) e rode de novo")
+          m = re.search(rb"aps-environment</key>\s*<string>(\w+)", open("ent.plist", "rb").read())
+          no_app, no_perfil = m and m.group(1).decode(), p.get("Entitlements", {}).get("aps-environment")
+          print("push no perfil:", no_perfil, "| push no app:", no_app)
+          if no_app != "production" or no_perfil != "production":
+              sys.exit("!!! sem o push de producao: confira Push Notifications no App ID com.gtm.rede")
+          if len(ar) < 2:
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                  f.write("### Atencao: o perfil do relogio tem um aparelho so. Se o app nao chegar ao relogio, confira o UDID dele em Devices.\n")
+          open("vence.txt", "w").write(p["ExpirationDate"].strftime("%d/%m/%Y"))
+          PY
+
+          # para o servidor, nunca para o Release (os perfis dentro do IPA tem os UDIDs)
+          python3 ferramentas/atualizacao.py enviar rede Rede rede "$ASSINADO" \
+            "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/App/Assets.xcassets/AppIcon.appiconset/icone.png"
+
+      - name: Publicar o .ipa da AltStore num Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          QUANDO="$(TZ=America/Recife date '+%d/%m/%Y %H:%M')"
+          gh release create "$TAG" "$IPA" \
+            --target "$GITHUB_SHA" --latest \
+            --title "Rede build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})" \
+            --notes "IPA sem assinatura e sem o app do relogio, gerado em $QUANDO: instale pelo AltStore."
+          {
+            echo "## Rede build ${GITHUB_RUN_NUMBER} (${GITHUB_SHA::7})"
+            echo ""
+            if [ "${{ steps.assinado.outcome }}" = success ] && [ -f vence.txt ]; then
+              echo "**Link assinado** (iPhone e relogio): no servidor. O Bark avisa."
+              echo "O perfil vale ate $(cat vence.txt). Depois disso, um build novo renova."
+              echo ""
+            fi
+            echo "AltStore (sem o relogio):"
+            echo ""
+            echo "    altstore://install?url=https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${IPA}"
+            echo ""
+            echo "O rodape do app mostra: build ${GITHUB_RUN_NUMBER} · ${GITHUB_SHA::7}."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Resumo dos erros (se falhar)
-        if: failure()
+        if: failure() || steps.assinado.outcome == 'failure'
         run: |
-          [ -f xcodebuild.log ] && grep -n "error:" xcodebuild.log | head -80 || true
-          [ -f export.log ] && grep -niE "error|failed|ITMS-" export.log | head -60 || true
+          [ -f xcodebuild.log ] && grep -nE "error:|must be installed" xcodebuild.log | head -80 || true
+          [ -f export.log ] && grep -niE "error|failed|denied|permission" export.log | head -60 || true
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -134,3 +311,10 @@ jobs:
             xcodebuild.log
             export.log
           if-no-files-found: ignore
+
+      - name: O link assinado falhou
+        # o IPA da AltStore saiu mesmo assim; o vermelho aqui e para voce ver e me mandar o log
+        if: steps.assinado.outcome == 'failure'
+        run: |
+          echo "### O link assinado falhou (o IPA da AltStore saiu). Baixe o artefato logs e mande ao Claude" >> "$GITHUB_STEP_SUMMARY"
+          exit 1

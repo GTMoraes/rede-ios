@@ -3,12 +3,13 @@ options:
   bundleIdPrefix: com.gtm
   deploymentTarget:
     iOS: "26.0"
+    watchOS: "26.0"
   createIntermediateGroups: true
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    TARGETED_DEVICE_FAMILY: "1"
-    MARKETING_VERSION: "1.0.0"
+    SWIFT_STRICT_CONCURRENCY: minimal
+    MARKETING_VERSION: "1.1.0"
     CURRENT_PROJECT_VERSION: "1"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
@@ -21,6 +22,11 @@ targets:
     platform: iOS
     sources:
       - App
+      - Compartilhado
+    dependencies:
+      # o app do relógio vai dentro do app do iPhone, em Watch/
+      - target: RedeRelogio
+        embed: true
     info:
       path: App/Info.plist
       properties:
@@ -29,7 +35,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
         LSApplicationCategoryType: public.app-category.utilities
-        # só criptografia padrão (o TLS do https): o TestFlight não pergunta de exportação a cada build
+        # só criptografia padrão (o TLS do https)
         ITSAppUsesNonExemptEncryption: false
         # o roteador (10.0.0.1) e o GT-SRV (10.0.0.129) ficam na rede de casa: pede a permissão de Rede Local
         NSLocalNetworkUsageDescription: Para ler o status do roteador e medir a velocidade até ele e até o GT-SRV.
@@ -38,6 +44,11 @@ targets:
         # local, e o app não alcançava o GT-SRV fora de casa (o Safari, que não segue o ATS do app, alcançava)
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+        # o toque no aviso de versão nova (Bark) abre rede://atualizar
+        CFBundleURLTypes:
+          - CFBundleURLName: com.gtm.rede
+            CFBundleURLSchemes:
+              - rede
         UILaunchScreen:
           UIColorName: Fundo
         UIApplicationSupportsIndirectInputEvents: true
@@ -52,8 +63,39 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.gtm.rede
+        # a atualização pelo próprio app (App/Atualizacao.swift). Num TestFlight, tire: a Apple recusa
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) LINK_ASSINADO"
         # só iPhone: o XcodeGen põe "1,2" no alvo por padrão, e app de iPad sem as quatro orientações é recusado
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
     scheme: {}
+
+  # O app do relógio. O identificador TEM de começar pelo do iPhone, e o App ID com.gtm.rede.watchkitapp precisa existir
+  # na conta (sem capability).
+  RedeRelogio:
+    type: application
+    platform: watchOS
+    sources:
+      - Relogio
+      - Compartilhado
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.gtm.rede.watchkitapp
+        PRODUCT_NAME: RedeRelogio
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SDKROOT: watchos
+        TARGETED_DEVICE_FAMILY: "4"
+        SKIP_INSTALL: "YES"
+    info:
+      path: Relogio/Info.plist
+      properties:
+        CFBundleDisplayName: Rede
+        # mesma versão e build do app do iPhone
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        WKApplication: true
+        WKCompanionAppBundleIdentifier: com.gtm.rede
+        # sem o iPhone, o relógio fala com o roteador em http, no Wi-Fi de casa
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true

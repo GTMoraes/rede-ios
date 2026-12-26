@@ -49,9 +49,11 @@ endereço se identifica (`/nm/id`), para não vazar numa rede de fora que també
 | Pasta | O quê | Onde roda |
 |---|---|---|
 | `App/` | o app (Swift) | iPhone |
+| `Relogio/` | o app do relógio | Apple Watch |
+| `Compartilhado/` | código dos dois | iPhone e relógio |
+| `ferramentas/` | `atualizacao.py`: manda o IPA assinado e avisa | GitHub Actions |
 | `roteador/` | API (`api.lua`, CGI pelo nginx do roteador), `site.nginx.tpl`, `netmon.init`, `instalar.sh`, `desinstalar.sh` | AX3600 (`/etc/netmon`, `/etc/init.d/netmon`) |
 | `servidor-gt-srv/` | `server.js` + `docker-compose.yml` (container `rede-srv`, porta 9092) | GT-SRV |
-| `PARA-A-PASTA-.github-workflows/` | `build-ipa.yml` (vai para `.github/workflows/` à mão) | GitHub Actions |
 
 ## Instalar
 
@@ -94,10 +96,35 @@ Firewall do Windows (PowerShell como administrador, no GT-SRV):
 New-NetFirewallRule -DisplayName "Rede 9092 (LAN + Tailscale)" -Direction Inbound -Protocol TCP -LocalPort 9092 -RemoteAddress 10.0.0.0/24,100.64.0.0/10 -Action Allow -Profile Any
 ```
 
-### 3. App (TestFlight)
+### 3. Instalar no iPhone (link assinado)
 
-Molde do `nfsu2-ios` (assinatura gerenciada pela Apple; ver `Manuais/MANUAL-APP-EXPO-BUILDS.md`, seção 9).
-Bundle ID `com.gtm.rede`.
+Nada vai para o TestFlight. O GitHub compila, assina pela conta paga (ad hoc) e manda para o MinIO do GT-SRV, num endereço
+secreto; o Bark avisa e o próprio app se atualiza. Tudo em `Manuais/MANUAL-APP-IPHONE-LINK-ASSINADO-E-RELOGIO.md`.
+Pasta e esquema: `rede` (`rede://atualizar`).
+
+Uma vez só:
+
+1. App IDs `com.gtm.rede` (com Push Notifications) e `com.gtm.rede.watchkitapp` (sem capability).
+2. Segredos do repositório: `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_P8`, `APPLE_TEAM_ID` e `APPS_ENVIO`.
+3. Apagar a versão do TestFlight (o iPhone exige), abrir no Safari o link do Bark e colar o token em Ajustes.
+
+Depois, só `git push`. Não renomeie o `build-ipa.yml`: o número da build é o número da execução dele. Cada build também
+publica em Releases um IPA sem assinatura, sem push e sem o app do relógio, para a AltStore (plano B).
+
+## App do relógio (`Relogio/`)
+
+- **Tela principal:** internet (há quanto tempo, velocidade da WAN, quedas, modo do Wi-Fi), quem está pedindo acesso (tocar
+  abre Aprovar e Recusar) e Aparelhos.
+- **Aparelhos:** 5 GHz, 2,4 GHz e uma linha por porta de cabo (roteador IoT, GT-SRV…); cada uma abre a lista com nome e IP.
+- **Caminhos:** pergunta ao iPhone (`App/PonteRelogio.swift`), que alcança o roteador em casa ou pela Tailscale. Se ele não
+  atender em 7 s, o relógio fala direto com o roteador, só no Wi-Fi de casa, com o token que o iPhone mandou.
+- No modo Aprovação, o relógio sem o iPhone por perto entra no Wi-Fi com um MAC próprio: ele aparece como pendente e precisa
+  ser aprovado uma vez.
+- O último resumo fica guardado e aparece em cinza, com a idade, até chegar o novo.
+- Reiniciar o roteador ficou de fora de propósito.
+
+`Compartilhado/` vale para os dois: os modelos da API, a junção dos aparelhos (`Combinar.swift`), a conexão e o resumo do
+relógio (`Resumo.swift`).
 
 ## Detalhes que importam
 

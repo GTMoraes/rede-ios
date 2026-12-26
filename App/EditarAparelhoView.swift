@@ -81,6 +81,8 @@ struct EditarAparelhoView: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .onAppear { estado.fichaAberta = true }
+        .onDisappear { estado.fichaAberta = false }
         .task {
             fabricante = Fabricantes.descricao(a.mac)
             if fabricante == nil {

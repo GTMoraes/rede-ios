@@ -7,6 +7,7 @@ struct AjustesView: View {
     @AppStorage(Chave.servidorLAN) private var servidorLAN = Padrao.servidorLAN
     @AppStorage(Chave.servidorTS) private var servidorTS = Padrao.servidorTS
     @State private var testando = false
+    @ObservedObject private var relogio = PonteRelogio.shared
 
     var body: some View {
         NavigationStack {
@@ -55,6 +56,16 @@ struct AjustesView: View {
                 }
 
                 Section {
+                    LabeledContent("App no relógio", value: situacaoRelogio)
+                    LabeledContent("Ajustes enviados", value: relogio.envio)
+                    LabeledContent("Último pedido", value: relogio.ultimoPedido ?? "nenhum ainda")
+                } header: {
+                    Text("Apple Watch")
+                } footer: {
+                    Text("O relógio pergunta ao iPhone. Se ele não atender, tenta o roteador direto, pelo Wi-Fi de casa; para isso, o token e o endereço são enviados a ele.")
+                }
+
+                Section {
                     LabeledContent("Nomes guardados só neste iPhone", value: "\(estado.nomes.count)")
                     if !estado.nomes.isEmpty {
                         Button("Esquecer esses nomes (ficam os do roteador)", role: .destructive) {
@@ -62,14 +73,22 @@ struct AjustesView: View {
                         }
                     }
                     LabeledContent("Versão", value: versao)
+                    LabeledContent("Build", value: "\(BuildInfo.run) · \(BuildInfo.commit) · \(BuildInfo.date)")
+                    LinhaAtualizacao()
                 } header: {
                     Text("App")
                 }
             }
             .navigationTitle("Ajustes")
             .telaEscura()
-            .onChange(of: token) { _, _ in estado.redescobrir() }
-            .onChange(of: roteador) { _, _ in estado.redescobrir() }
+            .onChange(of: token) { _, _ in
+                estado.redescobrir()
+                relogio.mandarAjustes()
+            }
+            .onChange(of: roteador) { _, _ in
+                estado.redescobrir()
+                relogio.mandarAjustes()
+            }
             .onChange(of: servidorLAN) { _, _ in estado.redescobrir() }
             .onChange(of: servidorTS) { _, _ in estado.redescobrir() }
         }
@@ -86,9 +105,16 @@ struct AjustesView: View {
         }
     }
 
+    private var situacaoRelogio: String {
+        switch relogio.situacao {
+        case .conferindo: return "conferindo…"
+        case .semRelogio: return "sem relógio pareado"
+        case .faltaInstalar: return "não instalado"
+        case .instalado: return "instalado"
+        }
+    }
+
     private var versao: String {
-        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
-        let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
-        return "\(v) (\(b))"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
     }
 }

@@ -7,6 +7,9 @@ struct RedeApp: App {
     @UIApplicationDelegateAdaptor(Delegado.self) private var delegado
     @State private var estado = Estado()
 
+    // Antes de qualquer tela: acordado pelo relógio, o app roda sem tela nenhuma.
+    init() { PonteRelogio.shared.ligar() }
+
     var body: some Scene {
         WindowGroup {
             RaizView()
@@ -25,6 +28,8 @@ final class Navegacao {
     var aba = 0
     /// Pedido para abrir a aba Controle de Aparelhos (aviso de aparelho novo).
     var pedidoPendentes = false
+    /// Texto simples para mostrar por cima de qualquer aba (a atualização do app usa).
+    var aviso: String?
 
     func abrirPendentes() {
         aba = 1
@@ -54,6 +59,16 @@ struct RaizView: View {
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
+        .safeAreaInset(edge: .top, spacing: 0) { FaixaAtualizacao() }
+        // o toque no aviso de versão nova (Bark) abre rede://atualizar
+        .onOpenURL { url in _ = Atualizacao.shared.abriu(url) }
+        .onAppear { ligarAtualizacao() }
+        .onChange(of: fase) { _, nova in Atualizacao.shared.faseMudou(nova) }
+        .alert("Rede", isPresented: Binding(get: { nav.aviso != nil }, set: { if !$0 { nav.aviso = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(nav.aviso ?? "")
+        }
         // atualiza a cada 5 s enquanto o app está aberto (a tela de velocidade pausa durante os testes)
         .task(id: fase) {
             guard fase == .active else { return }
@@ -63,6 +78,14 @@ struct RaizView: View {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }
+    }
+
+    /// O app se fecha para atualizar: não no meio de um teste de velocidade nem com a ficha de um aparelho aberta.
+    private func ligarAtualizacao() {
+        let estado = estado
+        Atualizacao.shared.ocupado = { estado.pausado || estado.fichaAberta }
+        Atualizacao.shared.avisar = { Navegacao.shared.aviso = $0 }
+        Task { await Atualizacao.shared.procurar() }
     }
 }
 
